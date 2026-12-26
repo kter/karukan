@@ -1,8 +1,10 @@
 //! Type definitions for the IME engine
 
+use std::sync::Arc;
+
 use karukan_engine::{
-    DateConfig, DateRewriter, Dictionary, KanaKanjiConverter, RewriterChain, RomajiConverter,
-    SymbolStyle, WidthRules,
+    ChainTable, DateConfig, DateRewriter, Dictionary, KanaKanjiConverter, RewriterChain,
+    RomajiConverter, SymbolStyle, WidthRules,
 };
 
 use crate::config::settings::{CandidateWindow, SpaceStyle, StrategyMode};
@@ -110,9 +112,13 @@ pub struct EngineConfig {
     /// Maximum acceptable latency in milliseconds for auto-suggest (0 = disabled)
     /// When a main model conversion exceeds this, the engine adaptively switches to light_model
     pub max_latency_ms: u64,
+    /// Time one live conversion may take in milliseconds (0 = no limit). A
+    /// model that overruns it is abandoned for that keystroke and rested;
+    /// see `OverloadGuard`
+    pub timeout_ms: u64,
     /// Conversion strategy mode (adaptive, light, main)
     pub strategy: StrategyMode,
-    /// Show the detailed aux line (Ctrl+Shift+V toggles it).
+    /// Show the detailed aux line (でばっぐもーど switches it).
     pub verbose: bool,
     /// Whether live conversion is enabled at engine startup
     pub live_conversion: bool,
@@ -126,6 +132,9 @@ pub struct EngineConfig {
     pub space: SpaceStyle,
     /// Date/time phrases and their formats
     pub date: DateConfig,
+    /// A user romaji table replacing the built-in rules (see
+    /// `Settings::romaji_table`)
+    pub romaji_table: Option<Arc<ChainTable>>,
 }
 
 impl EngineConfig {
@@ -148,6 +157,7 @@ impl EngineConfig {
             beam_chars: settings.conversion.beam_chars,
             beam_width: settings.conversion.beam_width,
             max_latency_ms: settings.conversion.max_latency_ms,
+            timeout_ms: settings.conversion.timeout_ms,
             strategy: settings.conversion.strategy,
             verbose: settings.display.verbose,
             live_conversion: settings.conversion.live_conversion,
@@ -156,6 +166,7 @@ impl EngineConfig {
             width: settings.width,
             space: settings.symbol.space,
             date: settings.date.clone(),
+            romaji_table: settings.romaji_table.clone(),
         }
     }
 }
@@ -174,6 +185,7 @@ impl Default for EngineConfig {
             persona: String::new(),
             beam_width: 3,
             max_latency_ms: 100,
+            timeout_ms: 500,
             strategy: StrategyMode::default(),
             verbose: false,
             live_conversion: false,
@@ -182,6 +194,7 @@ impl Default for EngineConfig {
             width: WidthRules::default(),
             space: SpaceStyle::default(),
             date: DateConfig::default(),
+            romaji_table: None,
         }
     }
 }
@@ -208,8 +221,6 @@ pub(crate) enum InputMode {
     /// Hiragana mode (default) — romaji is converted to hiragana
     #[default]
     Hiragana,
-    /// Katakana mode — preedit displays katakana instead of hiragana
-    Katakana,
     /// Alphabet (direct input) mode — characters bypass romaji conversion
     Alphabet,
     /// Emoji shortcode mode — entered by typing `:` from Empty. Behaves
@@ -218,63 +229,35 @@ pub(crate) enum InputMode {
     Emoji,
 }
 
-/// Current [`InputMode`] plus the mode to come back to when a *temporary*
-/// mode (Emoji, Alphabet) ends. `comeback` always holds the last
-/// non-temporary mode and equals `current` while none is active, so
-/// exiting is an unconditional `current = comeback` — even a hop between
-/// two temporary modes exits to the user's real kana mode. Fields are
-/// private so every transition maintains the invariant.
+/// Current [`InputMode`]. Hiragana is the only lasting mode; Alphabet and
+/// Emoji last one composition and end back in Hiragana. Kana in another
+/// script is a conversion (F6–F8, Ctrl+K), not a mode.
 #[derive(Debug, Default)]
 pub(crate) struct ModeState {
-    /// Current input mode.
     current: InputMode,
-    /// The last non-temporary mode; what [`ModeState::exit_temporary`]
-    /// restores. Equal to `current` whenever `current` is not temporary.
-    comeback: InputMode,
 }
 
 impl ModeState {
-    /// Whether `mode` is a temporary, per-composition mode.
-    fn is_temporary(mode: InputMode) -> bool {
-        matches!(mode, InputMode::Emoji | InputMode::Alphabet)
-    }
-
     /// The current input mode.
     pub(crate) fn current(&self) -> InputMode {
         self.current
     }
 
-    /// Switch directly to `mode`. The user explicitly picked it, so it
-    /// also becomes the comeback target.
-    pub(crate) fn set(&mut self, mode: InputMode) {
-        debug_assert!(
-            !Self::is_temporary(mode),
-            "temporary mode {mode:?} must be entered via enter_temporary"
-        );
-        self.current = mode;
-        self.comeback = mode;
-    }
-
-    /// Enter a *temporary* mode, remembering the current one for
-    /// [`ModeState::exit_temporary`]. A hop between two temporary modes
-    /// keeps the original comeback target.
+    /// Enter a per-composition mode (Alphabet or Emoji).
     pub(crate) fn enter_temporary(&mut self, mode: InputMode) {
         debug_assert!(
-            Self::is_temporary(mode),
-            "enter_temporary called with non-temporary mode {mode:?}"
+            mode != InputMode::Hiragana,
+            "enter_temporary called with {mode:?}"
         );
-        if !Self::is_temporary(self.current) {
-            self.comeback = self.current;
-        }
         self.current = mode;
     }
 
-    /// End any temporary mode: come back to the last non-temporary mode.
-    /// No-op when none is active, so the commit/cancel/erase exit sites
-    /// call it unconditionally. This is what returns the next word to kana
-    /// without an explicit toggle key (issue #37).
+    /// End any temporary mode, back to Hiragana. No-op when none is
+    /// active, so the commit/cancel/erase exit sites call it
+    /// unconditionally. This is what returns the next word to kana without
+    /// an explicit toggle key (issue #37).
     pub(crate) fn exit_temporary(&mut self) {
-        self.current = self.comeback;
+        self.current = InputMode::Hiragana;
     }
 }
 
@@ -329,12 +312,15 @@ impl LiveConversion {
 }
 
 /// Dictionary store: system, user, and future cache dictionaries
+///
+/// `Arc` allows the (expensive-to-load) merged user dictionary to be shared
+/// across per-context engine instances via a process-global cache.
 #[derive(Default)]
 pub(in crate::core) struct Dictionaries {
     /// System dictionary for yada double-array trie lookup
-    pub system: Option<Dictionary>,
+    pub system: Option<std::sync::Arc<Dictionary>>,
     /// User dictionary (merged from user_dict_paths)
-    pub user: Option<Dictionary>,
+    pub user: Option<std::sync::Arc<Dictionary>>,
 }
 
 /// Conversion model dispatch strategy based on input length

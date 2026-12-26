@@ -278,25 +278,6 @@ fn test_shift_alphabet_reverts_to_hiragana_after_erase_to_empty() {
 }
 
 #[test]
-fn test_shift_alphabet_from_katakana_reverts_to_katakana() {
-    let mut engine = InputMethodEngine::new();
-
-    // Type a char, then switch to katakana mode (Ctrl+K)
-    engine.process_key(&press('a'));
-    engine.process_key(&press_ctrl(Keysym::KEY_K));
-    assert!(engine.mode.current() == InputMode::Katakana);
-
-    // Shift+A enters alphabet, remembering Katakana as the prior mode
-    engine.process_key(&press_shift('A'));
-    assert!(engine.mode.current() == InputMode::Alphabet);
-
-    // Commit → reverts to Katakana (the mode before the Shift gesture),
-    // not all the way to Hiragana
-    engine.process_key(&press_key(Keysym::RETURN));
-    assert!(engine.mode.current() == InputMode::Katakana);
-}
-
-#[test]
 fn test_alphabet_mode_aux_text() {
     let mut engine = InputMethodEngine::new();
 
@@ -398,57 +379,45 @@ fn ctrl_l_in_alphabet_or_emoji_is_consumed_noop() {
 
 #[test]
 fn ctrl_l_in_empty_passes_through_without_changing_mode() {
-    for mode in [InputMode::Hiragana, InputMode::Katakana] {
-        let mut engine = InputMethodEngine::new();
-        engine.mode.set(mode);
-        for keysym in [Keysym::KEY_L, Keysym::KEY_L_UPPER] {
-            let result = engine.process_key(&press_ctrl(keysym));
-            assert!(!result.consumed);
-            assert!(result.actions.is_empty());
-            assert!(matches!(engine.state(), InputState::Empty));
-            assert_eq!(engine.mode.current(), mode);
-        }
+    let mut engine = InputMethodEngine::new();
+    for keysym in [Keysym::KEY_L, Keysym::KEY_L_UPPER] {
+        let result = engine.process_key(&press_ctrl(keysym));
+        assert!(!result.consumed);
+        assert!(result.actions.is_empty());
+        assert!(matches!(engine.state(), InputState::Empty));
+        assert_eq!(engine.mode.current(), InputMode::Hiragana);
     }
 }
 
 #[test]
-fn ctrl_l_restores_prior_kana_mode_on_commit_or_cancel() {
-    for katakana in [false, true] {
-        for end_key in [Keysym::RETURN, Keysym::ESCAPE] {
-            let mut engine = InputMethodEngine::new();
-            for ch in "kan".chars() {
-                engine.process_key(&press(ch));
-            }
-            let prior_mode = if katakana {
-                engine.process_key(&press_ctrl(Keysym::KEY_K));
-                InputMode::Katakana
-            } else {
-                InputMode::Hiragana
-            };
-            let before = engine.preedit().unwrap().text().to_string();
-            engine.process_key(&press_ctrl(Keysym::KEY_L));
-            assert_eq!(engine.mode.current(), InputMode::Alphabet);
-            assert_eq!(engine.preedit().unwrap().text(), before);
-            if katakana {
-                assert_eq!(engine.input_buf.reading(), "カn");
-                assert!(engine.input_buf.pending().is_empty());
-            }
-            for ch in "linux".chars() {
-                engine.process_key(&press(ch));
-            }
-            let result = engine.process_key(&press_key(end_key));
-            if end_key == Keysym::RETURN {
-                let expected = format!("{before}linux");
-                assert!(
-                    result
-                        .actions
-                        .iter()
-                        .any(|a| matches!(a, EngineAction::Commit(text) if text == &expected))
-                );
-            }
-            assert!(matches!(engine.state(), InputState::Empty));
-            assert_eq!(engine.mode.current(), prior_mode);
+fn ctrl_l_restores_hiragana_mode_on_commit_or_cancel() {
+    for end_key in [Keysym::RETURN, Keysym::ESCAPE] {
+        let mut engine = InputMethodEngine::new();
+        for ch in "kan".chars() {
+            engine.process_key(&press(ch));
         }
+        let before = engine.preedit().unwrap().text().to_string();
+        engine.process_key(&press_ctrl(Keysym::KEY_L));
+        assert_eq!(engine.mode.current(), InputMode::Alphabet);
+        assert_eq!(engine.preedit().unwrap().text(), before);
+        for ch in "linux".chars() {
+            engine.process_key(&press(ch));
+        }
+        let result = engine.process_key(&press_key(end_key));
+        if end_key == Keysym::RETURN {
+            // The lone trailing n of "kan" settles as ん.
+            let expected = "かんlinux";
+            assert!(
+                result
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, EngineAction::Commit(text) if text == expected)),
+                "{:?}",
+                result.actions
+            );
+        }
+        assert!(matches!(engine.state(), InputState::Empty));
+        assert_eq!(engine.mode.current(), InputMode::Hiragana);
     }
 }
 

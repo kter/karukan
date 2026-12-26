@@ -46,6 +46,13 @@ impl Keysym {
     /// keyboards.
     pub const HENKAN: Keysym = Keysym(0xff23);
 
+    // Function keys (F6–F10 transliterate the composition)
+    pub const F6: Keysym = Keysym(0xffc3);
+    pub const F7: Keysym = Keysym(0xffc4);
+    pub const F8: Keysym = Keysym(0xffc5);
+    pub const F9: Keysym = Keysym(0xffc6);
+    pub const F10: Keysym = Keysym(0xffc7);
+
     // Space
     pub const SPACE: Keysym = Keysym(0x0020);
 
@@ -70,6 +77,8 @@ impl Keysym {
     pub const KEY_E_UPPER: Keysym = Keysym(0x0045); // uppercase 'E'
     pub const KEY_F: Keysym = Keysym(0x0066); // lowercase 'f'
     pub const KEY_F_UPPER: Keysym = Keysym(0x0046); // uppercase 'F'
+    pub const KEY_H: Keysym = Keysym(0x0068); // lowercase 'h'
+    pub const KEY_H_UPPER: Keysym = Keysym(0x0048); // uppercase 'H'
     pub const KEY_I: Keysym = Keysym(0x0069); // lowercase 'i'
     pub const KEY_I_UPPER: Keysym = Keysym(0x0049); // uppercase 'I'
     pub const KEY_J: Keysym = Keysym(0x006a); // lowercase 'j'
@@ -80,6 +89,8 @@ impl Keysym {
     pub const KEY_N_UPPER: Keysym = Keysym(0x004e); // uppercase 'N'
     pub const KEY_L: Keysym = Keysym(0x006c); // lowercase 'l'
     pub const KEY_L_UPPER: Keysym = Keysym(0x004c); // uppercase 'L'
+    pub const KEY_M: Keysym = Keysym(0x006d); // lowercase 'm'
+    pub const KEY_M_UPPER: Keysym = Keysym(0x004d); // uppercase 'M'
     pub const KEY_P: Keysym = Keysym(0x0070); // lowercase 'p'
     pub const KEY_P_UPPER: Keysym = Keysym(0x0050); // uppercase 'P'
     pub const KEY_R: Keysym = Keysym(0x0072); // lowercase 'r'
