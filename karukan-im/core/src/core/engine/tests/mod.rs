@@ -14,6 +14,7 @@ mod command;
 mod conversion;
 mod cursor;
 mod date;
+mod dictionary;
 mod emoji;
 mod katakana;
 mod learning;
