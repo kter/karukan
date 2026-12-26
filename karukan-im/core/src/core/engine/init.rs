@@ -1,6 +1,8 @@
 //! Engine initialization (model loading, dictionary setup)
 
-use std::sync::mpsc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, mpsc};
 
 use anyhow::{Context, Result};
 use karukan_engine::ModelSource;
@@ -18,6 +20,29 @@ use super::*;
 /// re-merged all dictionaries.
 static USER_DICT_CACHE: std::sync::OnceLock<Option<std::sync::Arc<Dictionary>>> =
     std::sync::OnceLock::new();
+
+/// Process-global cache of loaded system dictionaries, keyed by path.
+///
+/// The shipped dictionary is about 200 MB. Without this cache every input
+/// context held its own copy, so memory grew with each window typed in. A
+/// replaced file is picked up after a restart, like the models.
+static SYSTEM_DICT_CACHE: LazyLock<Mutex<HashMap<PathBuf, Arc<Dictionary>>>> =
+    LazyLock::new(Default::default);
+
+/// Load the system dictionary at `path`, or share the copy already loaded.
+/// The lock is held while loading so that two engines never load it twice.
+/// Failures are not cached: the next engine tries again.
+fn shared_system_dictionary(path: &Path) -> Result<Arc<Dictionary>> {
+    let mut cache = SYSTEM_DICT_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(dict) = cache.get(path) {
+        return Ok(dict.clone());
+    }
+    let dict = Arc::new(Dictionary::load(path)?);
+    cache.insert(path.to_path_buf(), dict.clone());
+    Ok(dict)
+}
 
 /// Converters produced by the background model-loading thread, handed to the
 /// engine through the `model_loading` channel.
@@ -180,6 +205,7 @@ impl InputMethodEngine {
     ///
     /// Uses `dict_path` from settings if specified, otherwise defaults to `data_dir/dict.bin`.
     /// If the file doesn't exist, the engine continues without a dictionary.
+    /// Engines using the same path share one loaded copy.
     pub fn init_system_dictionary(&mut self, dict_path: Option<&str>) {
         if self.dicts.system.is_some() {
             return;
@@ -199,10 +225,10 @@ impl InputMethodEngine {
             return;
         }
 
-        match Dictionary::load(&path) {
+        match shared_system_dictionary(&path) {
             Ok(dict) => {
-                debug!("System dictionary loaded from {:?}", path);
-                self.dicts.system = Some(std::sync::Arc::new(dict));
+                debug!("System dictionary ready from {:?}", path);
+                self.dicts.system = Some(dict);
             }
             Err(e) => {
                 debug!("Failed to load system dictionary from {:?}: {}", path, e);
