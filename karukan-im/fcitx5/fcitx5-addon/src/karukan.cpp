@@ -322,6 +322,13 @@ void KarukanEngine::reset(const InputMethodEntry& entry, InputContextEvent& even
     auto* ic = event.inputContext();
     auto* state = ic->propertyFor(&factory_);
 
+    // Apps send reset on mouse clicks, caret moves, or programmatic text
+    // changes. Commit pending input first so the user's composition is not
+    // silently discarded (same as deactivate()).
+    if (state->rustEngine() && karukan_engine_commit(state->rustEngine())) {
+        state->emitPendingCommit();
+    }
+
     state->reset();
 }
 
