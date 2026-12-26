@@ -5,16 +5,19 @@
 
 mod cache;
 mod chunk;
+mod command;
 mod conversion;
 mod cursor;
 mod display;
 mod filter;
+mod guard;
 mod init;
 mod input;
 mod input_buffer;
 mod mode;
 mod model;
 mod strategy;
+mod transliterate;
 mod types;
 
 pub use types::*;
@@ -22,6 +25,7 @@ pub use types::*;
 use std::collections::HashSet;
 
 use cache::{ConversionCache, ConversionCacheKey, ModelRole};
+use guard::{Budget, OverloadGuard};
 use input_buffer::InputBuffer;
 
 #[cfg(test)]
@@ -126,6 +130,9 @@ pub struct InputMethodEngine {
     config: EngineConfig,
     /// Conversion timing and adaptive model metrics
     metrics: ConversionMetrics,
+    /// Rests a model that overran its time budget, so a machine too busy
+    /// to convert in time still takes keystrokes
+    guard: OverloadGuard,
     /// Current input mode plus the mode to come back to when a temporary
     /// mode (Emoji, Alphabet) ends — see [`ModeState`]
     mode: ModeState,
@@ -180,6 +187,7 @@ impl InputMethodEngine {
             surrounding_context: None,
             config: EngineConfig::default(),
             metrics: ConversionMetrics::default(),
+            guard: OverloadGuard::new(EngineConfig::default().timeout_ms),
             mode: ModeState::default(),
             input_buf: InputBuffer::new(),
             live: LiveConversion::default(),
@@ -211,8 +219,13 @@ impl InputMethodEngine {
         // rebuilt rather than configured after the fact. It carries the
         // width rules too: a keystroke settles at the width in force when
         // it was typed.
-        engine.converters.romaji = RomajiConverter::with_rules(config.symbol, config.width);
+        // A user romaji table replaces the built-in rules altogether.
+        engine.converters.romaji = match &config.romaji_table {
+            Some(table) => RomajiConverter::with_chain_table(table.clone(), config.width),
+            None => RomajiConverter::with_rules(config.symbol, config.width),
+        };
         engine.converters.date = DateRewriter::new(config.date.clone());
+        engine.guard = OverloadGuard::new(config.timeout_ms);
         engine.config = config;
         engine
     }
@@ -346,6 +359,12 @@ impl InputMethodEngine {
         if candidates.select_on_page(digit).is_none() {
             return EngineResult::consumed();
         }
+        if let Some(result) = self.run_selected_command() {
+            return result;
+        }
+        let Some(candidates) = self.shown_candidates_mut() else {
+            return EngineResult::consumed();
+        };
         let Some(selected) = candidates.selected() else {
             return EngineResult::consumed();
         };
@@ -399,12 +418,6 @@ impl InputMethodEngine {
             preedit: preedit.clone(),
         };
         preedit
-    }
-
-    /// Convert hiragana in input_buf to katakana permanently.
-    /// Called when leaving Katakana mode so the preedit doesn't revert.
-    fn bake_katakana(&mut self) {
-        self.input_buf.bake_katakana();
     }
 
     /// Settle the pending romaji segment into the composed text at the cursor
@@ -490,9 +503,8 @@ impl InputMethodEngine {
         if key.keysym == Keysym::HENKAN && key.modifiers.any() {
             return None;
         }
-        // While a conversion is in flight (candidate window open) the kana
-        // modes cannot toggle: switching would katakana-bake the conversion
-        // *reading* (not the preedit) and defeat the Emoji-mode learning
+        // While a conversion is in flight (candidate window open) Emoji
+        // cannot toggle: switching would defeat the Emoji-mode learning
         // guard — the commit path checks the current mode to decide whether
         // the reading is safe to record in the kana-keyed learning cache.
         // Alphabet is exempt: it only says how the next keystroke is read,
@@ -506,15 +518,10 @@ impl InputMethodEngine {
         // Only consume the key when actually switching; otherwise pass through
         // so the system can properly track modifier state.
         if key.is_press && self.mode.current() != InputMode::Hiragana {
-            // Bake katakana before switching so preedit doesn't revert. No
-            // settling otherwise — the mode switch must not touch the
-            // elements, so live romaji (`ky` typed before an alphabet word)
-            // still combines after coming back to kana mode.
-            if self.mode.current() == InputMode::Katakana {
-                self.settle_romaji();
-                self.bake_katakana();
-            }
-            self.mode.set(InputMode::Hiragana);
+            // No settling — the mode switch must not touch the elements, so
+            // live romaji (`ky` typed before an alphabet word) still combines
+            // after coming back to kana mode.
+            self.mode.exit_temporary();
             // An open candidate window keeps its own line, mode indicator
             // included: a composing line here would hide the source-filter
             // header mid-view.
@@ -558,7 +565,7 @@ impl InputMethodEngine {
     fn settle_text(&self, text: &str) -> String {
         match self.mode.current() {
             InputMode::Alphabet | InputMode::Emoji => text.to_string(),
-            InputMode::Hiragana | InputMode::Katakana => {
+            InputMode::Hiragana => {
                 // Spaces follow `[symbol] space` the way symbols follow the
                 // width rules: NFKC flattens `　` to ` ` in the prompt, so
                 // the model can only ever answer with the half-width one.
@@ -656,14 +663,6 @@ impl InputMethodEngine {
             return self.toggle_live_conversion();
         }
 
-        // Ctrl+Shift+V: toggle the verbose aux line (works in all states)
-        if key.modifiers.control_key
-            && key.modifiers.shift_key
-            && (key.keysym == Keysym::KEY_V || key.keysym == Keysym::KEY_V_UPPER)
-        {
-            return self.toggle_verbose();
-        }
-
         // Reset adaptive model flag when starting a new word (first key in Empty state)
         if matches!(self.state, InputState::Empty) {
             self.metrics.adaptive_use_light_model = false;
@@ -733,6 +732,13 @@ impl InputMethodEngine {
                 self.record_learning(&reading, &text);
                 self.end_composition();
                 text
+            }
+            // The frontends commit this way when focus leaves. A selected
+            // command is not typed as its label, and since no confirmation
+            // could be seen, the setting is left as it was.
+            InputState::Conversion { .. } if self.selected_command().is_some() => {
+                self.end_composition();
+                String::new()
             }
             InputState::Conversion { .. } => {
                 let (text, selections) = self

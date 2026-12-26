@@ -13,7 +13,7 @@ fn conversion_window_engine() -> InputMethodEngine {
         candidate_window: CandidateWindow::Conversion,
         ..EngineConfig::default()
     });
-    engine.dicts.user = Some(dict_from_json(AI_DICT));
+    engine.dicts.user = Some(std::sync::Arc::new(dict_from_json(AI_DICT)));
     engine
 }
 
@@ -64,14 +64,12 @@ fn test_shortcuts_open_no_window() {
     let mut engine = conversion_window_engine();
     engine.process_key(&press('a'));
     engine.process_key(&press('i'));
-    let verbose = engine.process_key(&press_ctrl_shift(Keysym::KEY_V));
-    assert!(!opens_window(&verbose), "verbose: {:?}", verbose.actions);
     let live_off = engine.process_key(&press_ctrl_shift(Keysym::KEY_L));
     assert!(!opens_window(&live_off), "live off: {:?}", live_off.actions);
     let live_on = engine.process_key(&press_ctrl_shift(Keysym::KEY_L));
     assert!(!opens_window(&live_on), "live on: {:?}", live_on.actions);
-    engine.process_key(&press_ctrl(Keysym::KEY_K));
-    assert_eq!(engine.mode.current(), InputMode::Katakana);
+    engine.process_key(&press_shift('A'));
+    assert_eq!(engine.mode.current(), InputMode::Alphabet);
     let back = engine.process_key(&press_key(Keysym::HENKAN));
     assert_eq!(engine.mode.current(), InputMode::Hiragana);
     assert!(!opens_window(&back), "mode toggle: {:?}", back.actions);
@@ -135,7 +133,7 @@ fn test_emoji_picker_still_shows() {
 #[test]
 fn test_window_opens_while_typing_by_default() {
     let mut engine = make_live_conversion_engine();
-    engine.dicts.user = Some(dict_from_json(AI_DICT));
+    engine.dicts.user = Some(std::sync::Arc::new(dict_from_json(AI_DICT)));
     engine.process_key(&press('a'));
     let result = engine.process_key(&press('i'));
     assert!(shows_candidates(&result), "{:?}", result.actions);

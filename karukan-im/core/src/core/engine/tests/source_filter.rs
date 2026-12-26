@@ -279,12 +279,12 @@ fn test_dictionary_view_prefix_matches_from_one_char() {
     // The dictionary views are full browsers: predictive matches kick in
     // from the very first char, unlike the mixed list's 2-char guard.
     let mut engine = InputMethodEngine::new();
-    engine.dicts.user = Some(dict_from_json(
+    engine.dicts.user = Some(std::sync::Arc::new(dict_from_json(
         r#"[
         {"reading":"あ","candidates":[{"surface":"亜","score":1.0}]},
         {"reading":"あい","candidates":[{"surface":"藍","score":1.0}]}
     ]"#,
-    ));
+    )));
 
     engine.process_key(&press('a'));
     engine.process_key(&press_key(Keysym::SPACE));
@@ -309,12 +309,12 @@ fn test_typing_narrows_within_the_filtered_view() {
     // fzf-style: typing while a source view is active keeps the view and
     // narrows it with the grown reading.
     let mut engine = InputMethodEngine::new();
-    engine.dicts.user = Some(dict_from_json(
+    engine.dicts.user = Some(std::sync::Arc::new(dict_from_json(
         r#"[
         {"reading":"あ","candidates":[{"surface":"亜","score":1.0}]},
         {"reading":"あい","candidates":[{"surface":"藍","score":1.0}]}
     ]"#,
-    ));
+    )));
 
     engine.process_key(&press('a'));
     engine.process_key(&press_key(Keysym::SPACE));
@@ -341,12 +341,12 @@ fn test_backspace_widens_within_the_filtered_view() {
     // The mirror of typing-refine: Backspace shrinks the reading and the
     // view re-expands; emptying the buffer exits cleanly.
     let mut engine = InputMethodEngine::new();
-    engine.dicts.user = Some(dict_from_json(
+    engine.dicts.user = Some(std::sync::Arc::new(dict_from_json(
         r#"[
         {"reading":"あ","candidates":[{"surface":"亜","score":1.0}]},
         {"reading":"あい","candidates":[{"surface":"藍","score":1.0}]}
     ]"#,
-    ));
+    )));
 
     engine.process_key(&press('a'));
     engine.process_key(&press('i'));
@@ -364,6 +364,31 @@ fn test_backspace_widens_within_the_filtered_view() {
     // Emptying the buffer leaves the conversion entirely.
     engine.process_key(&press_key(Keysym::BACKSPACE));
     assert!(matches!(engine.state(), InputState::Empty));
+}
+
+#[test]
+fn test_ctrl_h_widens_within_the_filtered_view() {
+    // Ctrl+H follows the same filtered-view branch as Backspace, not the
+    // plain cancel: the view stays open and the reading shrinks.
+    let mut engine = InputMethodEngine::new();
+    engine.dicts.user = Some(std::sync::Arc::new(dict_from_json(
+        r#"[
+        {"reading":"あ","candidates":[{"surface":"亜","score":1.0}]},
+        {"reading":"あい","candidates":[{"surface":"藍","score":1.0}]}
+    ]"#,
+    )));
+
+    engine.process_key(&press('a'));
+    engine.process_key(&press('i'));
+    engine.process_key(&press_key(Keysym::SPACE));
+    engine.process_key(&press_ctrl(Keysym::KEY_T)); // 📝（候補なし）
+    engine.process_key(&press_ctrl(Keysym::KEY_T)); // 📚: [藍]
+
+    let result = engine.process_key(&press_ctrl(Keysym::KEY_H));
+    let aux = last_aux_text(&result).expect("aux text action");
+    assert!(aux.contains("[変換:📚]"), "aux was: {aux}");
+    assert!(matches!(engine.state(), InputState::Conversion { .. }));
+    assert_eq!(shown_texts(&engine), vec!["亜", "藍"]);
 }
 
 #[test]
@@ -743,12 +768,12 @@ fn test_dictionary_view_merges_both_dictionaries_user_first() {
     let mut engine = InputMethodEngine::new();
     // Deterministic model result (a cache hit stands in for the model).
     seed_model_cache(&mut engine, "アイ", "", &["合い"]);
-    engine.dicts.user = Some(dict_from_json(
+    engine.dicts.user = Some(std::sync::Arc::new(dict_from_json(
         r#"[{"reading":"あい","candidates":[{"surface":"藍","score":1.0}]}]"#,
-    ));
-    engine.dicts.system = Some(dict_from_json(
+    )));
+    engine.dicts.system = Some(std::sync::Arc::new(dict_from_json(
         r#"[{"reading":"あい","candidates":[{"surface":"藍","score":1.0},{"surface":"愛","score":2.0}]}]"#,
-    ));
+    )));
 
     engine.process_key(&press('a'));
     engine.process_key(&press('i'));
@@ -1114,26 +1139,23 @@ fn test_conversion_aux_counter_uses_the_beam_budget() {
 }
 
 #[test]
-fn test_verbose_toggle_keeps_what_conversion_needs() {
-    // Ctrl+Shift+V only adds or removes the debug details. What the user
-    // needs to convert — the state, the reading, the candidate's source —
-    // stays either way.
-    let mut engine = engine_with_learned("あい", "愛");
-    engine.process_key(&press('a'));
-    engine.process_key(&press('i'));
-    let quiet = last_aux_text(&engine.process_key(&press_key(Keysym::SPACE))).expect("aux");
-    assert!(quiet.contains("[変換]"), "state: {quiet}");
-    assert!(quiet.contains("あい"), "reading: {quiet}");
-    assert!(quiet.contains("📝"), "candidate source: {quiet}");
-    assert!(!quiet.contains("推論"), "timing is a detail: {quiet}");
-
-    // The toggle re-renders the line being looked at, so the details show
-    // now rather than on the next keystroke.
-    let loud = last_aux_text(&engine.process_key(&press_ctrl_shift(Keysym::KEY_V))).expect("aux");
-    assert!(loud.contains("[変換]"), "state: {loud}");
-    assert!(loud.contains("あい"), "reading: {loud}");
-    assert!(loud.contains("📝"), "candidate source: {loud}");
-    assert!(loud.contains("推論"), "timing now shown: {loud}");
+fn test_verbose_keeps_what_conversion_needs() {
+    // Verbose mode only adds the debug details. What the user needs to
+    // convert — the state, the reading, the candidate's source — is on the
+    // line either way.
+    let convert = |verbose: bool| {
+        let mut engine = engine_with_learned("あい", "愛");
+        engine.config.verbose = verbose;
+        engine.process_key(&press('a'));
+        engine.process_key(&press('i'));
+        last_aux_text(&engine.process_key(&press_key(Keysym::SPACE))).expect("aux")
+    };
+    for (verbose, aux) in [(false, convert(false)), (true, convert(true))] {
+        assert!(aux.contains("[変換]"), "state: {aux}");
+        assert!(aux.contains("あい"), "reading: {aux}");
+        assert!(aux.contains("📝"), "candidate source: {aux}");
+        assert_eq!(aux.contains("推論"), verbose, "timing is a detail: {aux}");
+    }
 }
 
 #[test]
@@ -1163,12 +1185,12 @@ fn test_filtered_view_aux_shows_what_is_being_typed() {
     // selected candidate's own reading, which for a predictive entry runs
     // past what was typed and left no sign of the actual input.
     let mut engine = InputMethodEngine::new();
-    engine.dicts.user = Some(dict_from_json(
+    engine.dicts.user = Some(std::sync::Arc::new(dict_from_json(
         r#"[
         {"reading":"わせだ","candidates":[{"surface":"早稲田","score":1.0}]},
         {"reading":"わせだだいがく","candidates":[{"surface":"早稲田大学","score":1.0}]}
     ]"#,
-    ));
+    )));
     for c in ['w', 'a', 's', 'e', 'd', 'a'] {
         engine.process_key(&press(c));
     }

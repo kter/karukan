@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use tracing::debug;
 
 use super::filter::source_for_key;
+use super::transliterate::Transliteration;
 use super::*;
 use crate::core::preedit::{AttributeType, PreeditSegment};
 
@@ -21,6 +22,23 @@ const MAX_PREDICTIVE_SUGGESTIONS: usize = 3;
 /// Min typed characters before predictive dictionary lookup kicks in — a
 /// single key would flood the list from a large dictionary
 const MIN_PREDICTIVE_PREFIX_CHARS: usize = 2;
+
+/// What the dictionaries hold for a reading, by how each entry matched.
+/// Both lists run user dictionary first, then system.
+pub(super) struct DictionaryHits {
+    /// Entries registered under the typed reading itself.
+    exact: Vec<AnnotatedCandidate>,
+    /// Entries whose reading extends it (けいざい → 経済移民): longer words
+    /// the user may not have meant. Each carries its full reading.
+    predictive: Vec<AnnotatedCandidate>,
+}
+
+impl DictionaryHits {
+    /// Every hit in display order: the exact matches, then the predictive.
+    pub(super) fn into_candidates(self) -> impl Iterator<Item = AnnotatedCandidate> {
+        self.exact.into_iter().chain(self.predictive)
+    }
+}
 
 /// How the unresolved romaji tail constrains the predictive lookup.
 enum TailConstraint {
@@ -175,9 +193,15 @@ impl InputMethodEngine {
     /// conversion window, settled at the configured width.
     fn to_conversion_candidate_list(
         &self,
-        candidates: Vec<AnnotatedCandidate>,
+        mut candidates: Vec<AnnotatedCandidate>,
         reading: &str,
     ) -> CandidateList {
+        // A setting typed by name sits second: the plain conversion stays
+        // first, so writing the word itself is unchanged. Inserted here so a
+        // list rebuilt in place (Ctrl+Backspace) keeps it too.
+        if let Some(command) = self.command_candidate(reading) {
+            candidates.insert(candidates.len().min(1), command);
+        }
         self.settle_candidates(
             candidates
                 .into_iter()
@@ -308,8 +332,9 @@ impl InputMethodEngine {
             .with_action(EngineAction::UpdateAuxText(aux))
     }
 
-    /// Dictionary candidates for a reading: user dict first, then system,
-    /// exact matches then predictive (prefix-extending) ones, deduped.
+    /// Dictionary candidates for a reading: exact matches and predictive
+    /// (prefix-extending) ones, each user dict first, then system, deduped
+    /// across all four. `limit` caps the two lists together.
     ///
     /// `pending` narrows the predictive lookup to readings the romaji tail
     /// can still become (わせ + `d` keeps わせだ…, drops わせり…);
@@ -323,7 +348,7 @@ impl InputMethodEngine {
         predictive_limit: usize,
         min_prefix_chars: usize,
         only: Option<CandidateSource>,
-    ) -> Vec<AnnotatedCandidate> {
+    ) -> DictionaryHits {
         let dicts = [
             (self.dicts.user.as_ref(), CandidateSource::UserDictionary),
             (self.dicts.system.as_ref(), CandidateSource::Dictionary),
@@ -331,7 +356,8 @@ impl InputMethodEngine {
         .into_iter()
         .filter(|(_, source)| only.is_none_or(|o| o == *source))
         .collect::<Vec<_>>();
-        let mut candidates = Vec::new();
+        let mut exact = Vec::new();
+        let mut predictive = Vec::new();
         let mut seen = HashSet::new();
 
         // Exact matches, user dictionary first — only when no romaji tail
@@ -345,11 +371,11 @@ impl InputMethodEngine {
                 continue;
             };
             for cand in result.candidates {
-                if candidates.len() >= limit {
+                if exact.len() >= limit {
                     break;
                 }
                 if seen.insert(cand.surface.clone()) {
-                    candidates.push(AnnotatedCandidate::new(cand.surface.clone(), source));
+                    exact.push(AnnotatedCandidate::new(cand.surface.clone(), source));
                 }
             }
         }
@@ -376,12 +402,12 @@ impl InputMethodEngine {
                     TailConstraint::Dead => unreachable!("checked above"),
                 };
                 for m in matches {
-                    if budget == 0 || candidates.len() >= limit {
+                    if budget == 0 || exact.len() + predictive.len() >= limit {
                         break;
                     }
                     if seen.insert(m.candidate.surface.clone()) {
                         budget -= 1;
-                        candidates.push(
+                        predictive.push(
                             AnnotatedCandidate::new(m.candidate.surface.clone(), source)
                                 .with_reading(Some(m.reading.to_string())),
                         );
@@ -390,7 +416,7 @@ impl InputMethodEngine {
             }
         }
 
-        candidates
+        DictionaryHits { exact, predictive }
     }
 
     /// Classify the unresolved romaji tail for predictive lookup.
@@ -407,7 +433,14 @@ impl InputMethodEngine {
     }
 
     /// Build the mixed candidate list, deduped in priority order:
-    /// Learning → User Dictionary → Model → System Dictionary → Fallback.
+    /// Learning → User Dictionary (exact) → Model → System Dictionary
+    /// (exact) → predictive dictionary matches → Fallback.
+    ///
+    /// Only an exact match is an answer to what was typed, so only those
+    /// sit around the model. A predictive match is a longer word the user
+    /// may not have meant, and follows every exact one whichever dictionary
+    /// it came from: with a user dictionary of several hundred thousand
+    /// words, けいざい would otherwise open on 経済移民 with 経済 pages away.
     ///
     /// `base`/`pending` split the reading for the dictionary lookup (the
     /// unresolved romaji tail narrows prediction).
@@ -450,7 +483,6 @@ impl InputMethodEngine {
         let hiragana = reading.to_string();
         let katakana = karukan_engine::hiragana_to_katakana(reading);
 
-        // Priority: Learning → User Dictionary → Model → System Dictionary → Fallback
         let mut builder = CandidateBuilder::new();
 
         // 1. Learning cache candidates (highest priority).
@@ -467,20 +499,21 @@ impl InputMethodEngine {
             }
         }
 
-        // 2. User dictionary candidates (system dictionary follows the model
-        //    in step 4, so the two are split here).
-        let (user_dict, system_dict): (Vec<_>, Vec<_>) = self
-            .search_dictionaries(
-                base,
-                pending,
-                usize::MAX,
-                usize::MAX,
-                MIN_PREDICTIVE_PREFIX_CHARS,
-                None,
-            )
+        // 2. Exact user dictionary matches: what the user registered for
+        //    this very reading outranks the model.
+        let dictionary = self.search_dictionaries(
+            base,
+            pending,
+            usize::MAX,
+            usize::MAX,
+            MIN_PREDICTIVE_PREFIX_CHARS,
+            None,
+        );
+        let (user_exact, system_exact): (Vec<_>, Vec<_>) = dictionary
+            .exact
             .into_iter()
             .partition(|ac| ac.source == CandidateSource::UserDictionary);
-        for ac in user_dict {
+        for ac in user_exact {
             builder.push(ac);
         }
 
@@ -500,12 +533,17 @@ impl InputMethodEngine {
             }
         }
 
-        // 4. System dictionary candidates
-        for ac in system_dict {
+        // 4. Exact system dictionary matches
+        for ac in system_exact {
             builder.push(ac);
         }
 
-        // 5/6. Hiragana/katakana fallback + rewriter variants. Emoji mode
+        // 5. Predictive matches, user dictionary first
+        for ac in dictionary.predictive {
+            builder.push(ac);
+        }
+
+        // 6/7. Hiragana/katakana fallback + rewriter variants. Emoji mode
         // shows rewriter (emoji) candidates only — no kana pair, like an
         // emoji picker; Enter in Composing still commits the literal query.
         if self.mode.current() != InputMode::Emoji {
@@ -520,6 +558,12 @@ impl InputMethodEngine {
                     .with_description(description),
             );
         }
+        for (variant, description) in self.version_variants(reading) {
+            builder.push(
+                AnnotatedCandidate::new(variant, CandidateSource::Version)
+                    .with_description(description),
+            );
+        }
         // Rewriters run on the typed reading only; running them on other
         // sources' candidates would emit variants nobody asked for.
         for (variant, description) in self.rewriter_variants(reading) {
@@ -529,7 +573,7 @@ impl InputMethodEngine {
             );
         }
 
-        // 7. Back-fill descriptions. Symbol names are Fallback-only —
+        // 8. Back-fill descriptions. Symbol names are Fallback-only —
         //    model/dict/learning candidates must not inherit labels like
         //    「金 = 部首」 — while width annotations (`[全]カタカナ`) apply to
         //    any pure-kana candidate that still has none. The single-kanji
@@ -632,7 +676,7 @@ impl InputMethodEngine {
             MIN_PREDICTIVE_PREFIX_CHARS,
             None,
         )
-        .into_iter()
+        .into_candidates()
         .map(|ac| ac.into_candidate(reading))
         .collect()
     }
@@ -677,6 +721,18 @@ impl InputMethodEngine {
         self.converters.date.rewrite(reading)
     }
 
+    /// `Karukan-0.1.0+g1396bb2` for ばーじょん, so a bug report can name
+    /// the exact build by typing it. None in emoji mode, like the dates.
+    pub(super) fn version_variants(&self, reading: &str) -> Vec<RewriteOutput> {
+        if self.mode.current() == InputMode::Emoji || !VERSION_READINGS.contains(&reading) {
+            return Vec::new();
+        }
+        vec![(
+            format!("Karukan-{}", karukan_engine::VERSION),
+            Some("バージョン".to_string()),
+        )]
+    }
+
     /// Build rule-based rewriter variants for the reading itself (e.g. for
     /// symbol input `「` → `『`, `【`, `（`, ...), date/time candidates first.
     /// Used in the auto-suggest path so users see mozc-style symbol variants
@@ -694,6 +750,11 @@ impl InputMethodEngine {
             .into_iter()
             .map(as_candidate(CandidateSource::Date))
             .chain(
+                self.version_variants(reading)
+                    .into_iter()
+                    .map(as_candidate(CandidateSource::Version)),
+            )
+            .chain(
                 self.rewriter_variants(reading)
                     .into_iter()
                     .map(as_candidate(CandidateSource::Rewriter)),
@@ -707,8 +768,17 @@ impl InputMethodEngine {
         if key.modifiers.alt_key {
             return EngineResult::not_consumed();
         }
+        if let Some(form) = Transliteration::for_key(key)
+            && self.mode.current() != InputMode::Emoji
+        {
+            return self.transliterate(form);
+        }
         match key.keysym {
             Keysym::RETURN => self.commit_conversion(),
+            // Ctrl+M commits like Enter, matching mozc's MS-IME keymap.
+            Keysym::KEY_M | Keysym::KEY_M_UPPER if key.modifiers.control_key => {
+                self.commit_conversion()
+            }
             Keysym::ESCAPE => self.cancel_conversion(),
             Keysym::LEFT if key.modifiers.shift_key => self.resize_focused_segment(-1),
             Keysym::RIGHT if key.modifiers.shift_key => self.resize_focused_segment(1),
@@ -741,6 +811,14 @@ impl InputMethodEngine {
             }
             // Backspace cancels back to the composition, like Escape.
             Keysym::BACKSPACE => self.cancel_conversion(),
+            // Ctrl+H deletes like Backspace, matching mozc's MS-IME keymap.
+            Keysym::KEY_H | Keysym::KEY_H_UPPER if key.modifiers.control_key => {
+                if self.state.filter().is_some() {
+                    self.refine_through_composing(key)
+                } else {
+                    self.cancel_conversion()
+                }
+            }
             // Caret keys drop back to editing, the same way a caret move
             // ends the live-conversion display while composing: the
             // conversion (and its source filter) dissolves and the raw
@@ -1019,6 +1097,9 @@ impl InputMethodEngine {
 
     /// Commit the current conversion
     fn commit_conversion(&mut self) -> EngineResult {
+        if let Some(result) = self.run_selected_command() {
+            return result;
+        }
         let Some((text, selections)) = self.selected_conversion_info() else {
             return EngineResult::not_consumed();
         };
@@ -1209,3 +1290,6 @@ impl InputMethodEngine {
             .with_action(EngineAction::UpdateAuxText(aux))
     }
 }
+
+/// Readings that convert to the running build's version.
+const VERSION_READINGS: [&str; 3] = ["ばーじょん", "ゔぁーじょん", "う゛ぁーじょん"];

@@ -28,7 +28,8 @@ impl InputMethodEngine {
     /// Input no longer than one chunk — the common case — is a single
     /// whole-buffer model call.
     pub(super) fn chunked_auto_suggest(&mut self) -> Option<String> {
-        let full_reading = self.input_buf.reading();
+        let mut full_reading = self.input_buf.reading();
+        full_reading.extend(self.settled_tail());
         if full_reading.is_empty() {
             self.chunks.clear();
             return None;
@@ -193,7 +194,7 @@ impl InputMethodEngine {
     /// Model conversion of one chunk's `reading` given `lctx`, falling back to
     /// the reading itself when the model yields nothing.
     fn convert_chunk(&mut self, reading: &str, lctx: &str) -> String {
-        self.run_kana_kanji_conversion(reading, lctx, 1)
+        self.run_kana_kanji_conversion(reading, lctx, 1, Budget::Live)
             .into_iter()
             .next()
             .unwrap_or_else(|| reading.to_string())
